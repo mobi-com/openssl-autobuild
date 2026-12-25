@@ -18,7 +18,7 @@ function Build-OpenSSL {
         $fips = 'enable-fips'
     }
     if ($build_type -eq 'static') {
-        $options = '-static'
+        $options = 'no-shared'
     } else {
         $options = ''
     }
