@@ -4,18 +4,48 @@ on:
   schedule:
     - cron: '20 5 * * *'
   push:
+    branches: [main]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
-    branches:
-      - 'main'
+
+permissions:
+  contents: read
 
 jobs:
+  discover:
+    runs-on: ubuntu-latest
+    outputs:
+      plan: ${{ steps.plan.outputs.plan }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The rebuild check needs the last commit that touched the build scripts.
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Test release discovery, build planning, and README generation
+        run: python3 -B -m unittest discover -s .scripts
+      - name: Find supported OpenSSL releases and plan missing builds
+        id: plan
+        run: |
+          plan=$(python3 .scripts/releases.py discover)
+          printf 'plan=%s\n' "$plan" >> "$GITHUB_OUTPUT"
+      - name: Preview README on pull requests
+        if: github.event_name == 'pull_request'
+        env:
+          RELEASES: ${{ toJSON(fromJSON(steps.plan.outputs.plan).releases) }}
+        run: |
+          python3 .scripts/releases.py readme
+          git diff -- README.md
+
   build:
+    name: build (${{ matrix.arch }}, ${{ matrix.branch }}, ${{ matrix.options }})
+    needs: discover
+    if: ${{ fromJSON(needs.discover.outputs.plan).has_builds }}
     strategy:
       fail-fast: false
       matrix:
-        arch: [x86, x64]
-        index: [0, 1, 2, 3, 4]
-        options: [dll, static]
+        include: ${{ fromJSON(needs.discover.outputs.plan).builds }}
 
     runs-on: windows-latest
 
@@ -24,6 +54,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Setup nasm
         uses: ilammy/setup-nasm@v1
@@ -34,7 +66,9 @@ jobs:
           arch: ${{matrix.arch}}
 
       - name: Build
-        run: .scripts/autobuild.ps1 ${{matrix.index}} ${{matrix.options}}
+        env:
+          OPENSSL_URL: ${{ matrix.url }}
+        run: .scripts/autobuild.ps1 $env:OPENSSL_URL ${{ matrix.options }}
 
       - name: Upload
         if: ${{github.ref == 'refs/heads/main'}}
@@ -47,3 +81,32 @@ jobs:
             icacls identity /inheritance:r /c
             scp -O -i identity -o StrictHostKeyChecking=no -o PasswordAuthentication=no *.zip ${{secrets.SSH_TARGET}}
           }
+
+  update-readme:
+    needs: [discover, build]
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.discover.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Update build links
+        env:
+          RELEASES: ${{ toJSON(fromJSON(needs.discover.outputs.plan).releases) }}
+        run: python3 .scripts/releases.py readme
+      - name: Commit README changes
+        run: |
+          if git diff --quiet -- README.md; then
+            exit 0
+          fi
+          remote_main=$(git ls-remote --exit-code origin refs/heads/main)
+          read -r main_sha _ <<< "$remote_main"
+          if [[ "$main_sha" != "$GITHUB_SHA" ]]; then
+            echo 'main has advanced; leaving README updates to a newer run.'
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- README.md
+          git commit -m 'Update supported OpenSSL builds'
+          git push origin HEAD:refs/heads/main
